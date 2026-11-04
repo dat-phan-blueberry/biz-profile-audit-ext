@@ -20,6 +20,7 @@ const ROOT = path.join(__dirname, "..");
 const PROFILE = process.env.PROFILE;
 const CHROME = process.env.CHROME || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const SLOW = process.argv.includes("--slow");
+const BACKGROUND = process.argv.includes("--background");
 const AI = process.argv.includes("--ai");
 const ONLY = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1] : null;
 const AI_SECTIONS = (process.env.SECTIONS || "menu,attributes,special_hours").split(",");
@@ -67,8 +68,14 @@ const count = {
 };
 
 (async () => {
-  const ctx = await chromium.launchPersistentContext(PROFILE, { executablePath: CHROME, headless: false, viewport: { width: 1300, height: 900 }, locale: "vi-VN" });
+  // Playwright mặc định tắt cơ chế làm chậm tab nền; máy sale thì không. --background bật lại và để tab Maps ở nền
+  // như khi extension mở (chrome.tabs.create active:false) trong lúc sale xem trang Địa Bạ.
+  const ctx = await chromium.launchPersistentContext(PROFILE, {
+    executablePath: CHROME, headless: false, viewport: { width: 1300, height: 900 }, locale: "vi-VN",
+    ...(BACKGROUND ? { ignoreDefaultArgs: ["--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"] } : {}),
+  });
   const page = ctx.pages()[0] || await ctx.newPage();
+  if (BACKGROUND) { const front = await ctx.newPage(); await front.goto("about:blank"); await front.bringToFront(); }
   if (SLOW) {
     // Giả máy sale: CPU chậm x4 + mạng 4G yếu (trễ 300ms, ~1,5 Mbps).
     const cdp = await ctx.newCDPSession(page);

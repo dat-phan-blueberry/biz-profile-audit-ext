@@ -17,10 +17,29 @@
 // Tiện ích chờ thời gian
 var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Chờ điều kiện đúng (poll 200ms), hết hạn trả về false. */
+/**
+ * Trang ẩn (tab nền, cửa sổ Maps bị che kín/thu nhỏ) thì trình duyệt ngừng vẽ: bấm nhóm món không đổi nội dung,
+ * script báo "chưa tải xong" còn AI bấm lặp mãi (tái hiện trên Chrome thật 04/11). Tạm dừng tới khi hiện lại —
+ * không tính vào hạn, không gọi AI, không đọc trang đứng hình. Trả về số ms đã chờ.
+ */
+async function diabaWaitVisible(section) {
+  if (document.visibilityState !== "hidden") return 0;
+  const t0 = Date.now();
+  reportProgress(section, "running", "Tạm dừng: tab Google Maps đang bị ẩn. Hãy mở lại tab Google Maps và giữ nguyên tới khi xong.");
+  while (document.visibilityState === "hidden" && !window.__diabaStop?.[section] && !window.__diabaStop?.[`ai:${section}`]) {
+    markProgress(section);
+    await wait(1000);
+  }
+  await wait(1000); // để Maps vẽ lại nội dung
+  reportProgress(section, "running", "Tab Google Maps đã hiện lại, đọc tiếp…");
+  return Date.now() - t0;
+}
+
+/** Chờ điều kiện đúng (poll 200ms), hết hạn trả về false. Thời gian trang bị ẩn không tính vào hạn. */
 var waitFor = async (check, timeoutMs) => {
-  const end = Date.now() + timeoutMs;
+  let end = Date.now() + timeoutMs;
   while (Date.now() < end) {
+    if (document.visibilityState === "hidden") { end += await diabaWaitVisible(window.__diabaSection || "menu"); continue; }
     try { if (check()) return true; } catch { /* DOM đang đổi */ }
     await wait(200);
   }
@@ -130,13 +149,14 @@ async function readMenuGroup(section) {
   }, 12000);
   if (!ready || window.__diabaStop?.menu) throw new Error(`Chưa tải xong nhóm ${section}`);
   const items = new Map();
-  const end = Date.now() + 20000;
+  let end = Date.now() + 20000;
   let stableBottom = 0;
   let signature = "";
   const region = menuRegion(placePane());
   region.scrollTop = 0;
   while (Date.now() < end && !window.__diabaStop?.menu) {
     await wait(400);
+    if (document.visibilityState === "hidden") { end += await diabaWaitVisible("menu"); continue; }
     const current = menuRegion(placePane());
     if (!current || findTab()?.getAttribute("aria-selected") !== "true") throw new Error(`Nhóm ${section} đã thay đổi khi đang đọc`);
     const read = menuItemsIn(current);
@@ -362,6 +382,7 @@ var withDeadline = async (stopKey, promise, ms, { idle = false } = {}) => {
 
 /** Script trước; script lỗi / ra 0 / hết giờ → AI agent làm; script kết luận "không có" → AI kiểm lại. */
 async function collectSection(section, collect) {
+  window.__diabaSection = section;
   // Options "Kiểm thử AI": bỏ qua script để kiểm AI agent tự làm được (Google đổi giao diện).
   const forceAi = await new Promise((r) => { try { chrome.storage.local.get("forceAi", (v) => r(!!v?.forceAi)); } catch { r(false); } });
   reportProgress(section, "running", forceAi ? "Kiểm thử AI: bỏ qua script…" : "Script đang đọc trang…");

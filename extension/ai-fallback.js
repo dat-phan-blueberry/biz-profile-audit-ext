@@ -165,6 +165,8 @@ function agentSnapshot() {
 
 /** Bấm phần tử rồi chờ trang đổi (tối đa 5s). Trả về trang có đổi hay không. */
 async function agentClick(ctx, el) {
+  // Trang ẩn không vẽ lại: bấm lúc đó thì "trang không đổi" và AI bấm lặp mãi.
+  if (typeof diabaWaitVisible === "function") await diabaWaitVisible(ctx.section);
   const root = agentRoot();
   let changed = false;
   const obs = new MutationObserver(() => { changed = true; });
@@ -411,6 +413,7 @@ async function runAiAgent(section, opts = {}) {
   try {
     for (ctx.step = 1; ctx.step <= AGENT_MAX_STEPS; ctx.step++) {
       ctx.checkStop();
+      if (typeof diabaWaitVisible === "function") await diabaWaitVisible(section);
       const snap = agentSnapshot();
       if (section === "menu") for (const group of agentMenuState().groups) ctx.expectedMenuGroups.add(group);
       if (snap.fold !== lastFold) { textOffset = 0; lastFold = snap.fold; }

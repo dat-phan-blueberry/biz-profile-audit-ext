@@ -87,16 +87,21 @@ const llmByTab = new Map();
 // Cả phiên tối đa 20 phút: AI agent có thể phải chờ quota theo phút. Web chỉ báo lỗi khi 2 phút không có tiến trình.
 const COLLECT_TIMEOUT_MS = 20 * 60000;
 
-async function collectFromMapsUrl(mapsUrl, missing = ["menu", "attributes", "special_hours"], onProgress = () => {}, askLlm = null) {
+async function collectFromMapsUrl(mapsUrl, missing = ["menu", "attributes", "special_hours"], onProgress = () => {}, askLlm = null, origin = null) {
   let tab = null;
   const steps = [];
   const errors = [];
 
   try {
-    // 1. Mở tab mới ở chế độ không active (chạy ngầm)
-    onProgress({ stage: "open", detail: "Đang mở Google Maps…" });
+    // 1. Mở Maps ở tab ĐANG HIỂN THỊ ngay cạnh trang Địa Bạ. Tab nền bị trình duyệt ngừng vẽ: bấm nhóm món không đổi
+    //    nội dung, script hỏng và AI bấm lặp mãi (tái hiện trên Chrome thật 04/11). Cửa sổ riêng cũng bị che/ẩn tuỳ
+    //    Windows xếp lớp, không điều khiển được; chuyển tab trong cùng cửa sổ thì trình duyệt bảo đảm.
+    onProgress({ stage: "open", detail: "Đang mở Google Maps ở tab bên cạnh (tự đóng và quay lại trang này khi xong)…" });
     steps.push({ action: "create_tab", url: mapsUrl });
-    tab = await chrome.tabs.create({ url: mapsUrl, active: false });
+    tab = await chrome.tabs.create({
+      url: mapsUrl, active: true,
+      ...(origin?.windowId != null ? { windowId: origin.windowId, index: origin.index + 1, openerTabId: origin.id } : {}),
+    });
     progressByTab.set(tab.id, onProgress);
     if (askLlm) llmByTab.set(tab.id, askLlm);
 
@@ -153,14 +158,16 @@ async function collectFromMapsUrl(mapsUrl, missing = ["menu", "attributes", "spe
       } catch {
         // Tab có thể đã bị đóng trước đó
       }
+      // Quay về trang Địa Bạ đã bấm thu thập.
+      if (origin?.id != null) chrome.tabs.update(origin.id, { active: true }).catch(() => {});
     }
   }
 }
 
 /** Chạy thu thập có hạn tổng; hết giờ vẫn trả kết quả (tab được đóng trong finally). */
-function collectWithDeadline(mapsUrl, missing, onProgress, askLlm) {
+function collectWithDeadline(mapsUrl, missing, onProgress, askLlm, origin) {
   return Promise.race([
-    collectFromMapsUrl(mapsUrl, missing, onProgress, askLlm),
+    collectFromMapsUrl(mapsUrl, missing, onProgress, askLlm, origin),
     wait(COLLECT_TIMEOUT_MS).then(() => ({ ok: false, data: {}, steps: [], errors: [`Quá ${COLLECT_TIMEOUT_MS / 1000}s chưa thu thập xong`] })),
   ]);
 }
@@ -198,7 +205,7 @@ chrome.runtime.onConnectExternal.addListener((port) => {
       post({ type: "result", ok: false, errors: ["Chỉ nhận link Google Maps."] });
       return;
     }
-    const result = await collectWithDeadline(message.mapsUrl, message.missing, (p) => post({ type: "progress", ...p }), askLlm);
+    const result = await collectWithDeadline(message.mapsUrl, message.missing, (p) => post({ type: "progress", ...p }), askLlm, port.sender?.tab);
     post({ type: "result", ...result });
   });
 });
@@ -223,7 +230,7 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
     }
 
     (async () => {
-      const result = await collectWithDeadline(mapsUrl, missing);
+      const result = await collectWithDeadline(mapsUrl, missing, undefined, undefined, sender.tab);
       sendResponse(result);
     })();
 
