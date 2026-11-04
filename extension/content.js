@@ -29,7 +29,7 @@ var waitFor = async (check, timeoutMs) => {
 
 var norm = (s) => (s || "").replace(/\s+/g, " ").trim();
 // Giá theo locale tài khoản: "219.000 ₫", "₫219,000", "từ 99.000 đ", "120k", "$12.50".
-var MENU_PRICE_RE = /^(?:từ\s*|from\s*)?(?:₫\s*\d{1,3}(?:[.,]\d{3})+(?:\s*[-–]\s*₫?\s*\d{1,3}(?:[.,]\d{3})+)?|\d{1,3}(?:[.,]\d{3})+(?:\s*[-–]\s*\d{1,3}(?:[.,]\d{3})+)?\s*(?:₫|đ|vnđ|vnd)|\d+(?:[.,]\d+)?\s*k|(?:US)?\$\s*\d+(?:[.,]\d{1,2})?)$/i;
+var MENU_PRICE_RE = /^(?:từ\s*|from\s*)?(?:₫\s*\d+(?:[.,]\d+)*(?:\s*[-–]\s*₫?\s*\d+(?:[.,]\d+)*)?|\d+(?:[.,]\d+)*(?:\s*[-–]\s*\d+(?:[.,]\d+)*)?\s*(?:₫|đ|vnđ|vnd)|\d+(?:[.,]\d+)?\s*k|(?:US)?\$\s*\d+(?:[.,]\d{1,2})?)$/i;
 
 var placePane = () => document.querySelector('div[role="main"]');
 
@@ -101,14 +101,55 @@ function menuItemsIn(region) {
     const lines = (card.innerText || "").split("\n").map(norm).filter(Boolean).filter((l) => l !== price);
     const name = nameEl ? norm(nameEl.textContent) : lines[0] || "";
     const description = lines.filter((l) => l !== name).join(" ");
-    if (name && !items.some((it) => it.name === name && it.price === price)) items.push({ name, description, price });
+    // Hai món khác nhau có thể trùng tên và giá (vd: cùng nhãn rượu, khác giống nho) → so cả mô tả.
+    if (name && !items.some((it) => it.name === name && it.price === price && it.description === description)) items.push({ name, description, price });
   }
   return items;
 }
 
 var menuRegion = (main) =>
-  main.querySelector('[role="region"][aria-label="Menu"], [role="region"][aria-label="Thực đơn"]') ||
-  Array.from(main.querySelectorAll('[role="region"]')).find((r) => /menu|thực đơn/i.test(r.getAttribute("aria-label") || ""));
+  main?.querySelector('[role="region"][aria-label="Menu"], [role="region"][aria-label="Thực đơn"]') ||
+  Array.from(main?.querySelectorAll('[role="region"]') || []).find((r) => /menu|thực đơn/i.test(r.getAttribute("aria-label") || ""));
+
+function menuTabs() {
+  const lists = Array.from(placePane()?.querySelectorAll('[role="tablist"]') || []);
+  return lists.length > 1 ? Array.from(lists[lists.length - 1].querySelectorAll('[role="tab"]'))
+    .filter(c => !/^(tổng\s*quan|overview)$/i.test(norm(c.getAttribute("aria-label") || c.innerText))) : [];
+}
+
+/** Đọc cả vùng cuộn; chỉ nhận sau khi nội dung ổn định và đã tới cuối nhóm. */
+async function readMenuGroup(section) {
+  const findTab = () => menuTabs().find(c => norm(c.getAttribute("aria-label") || c.innerText) === section);
+  const previous = norm(menuRegion(placePane())?.innerText);
+  const changed = findTab()?.getAttribute("aria-selected") !== "true";
+  if (changed) findTab()?.click();
+  const ready = await waitFor(() => {
+    if (window.__diabaStop?.menu) return true;
+    return findTab()?.getAttribute("aria-selected") === "true" && menuRegion(placePane())
+      && (!changed || norm(menuRegion(placePane())?.innerText) !== previous);
+  }, 12000);
+  if (!ready || window.__diabaStop?.menu) throw new Error(`Chưa tải xong nhóm ${section}`);
+  const items = new Map();
+  const end = Date.now() + 20000;
+  let stableBottom = 0;
+  let signature = "";
+  const region = menuRegion(placePane());
+  region.scrollTop = 0;
+  while (Date.now() < end && !window.__diabaStop?.menu) {
+    await wait(400);
+    const current = menuRegion(placePane());
+    if (!current || findTab()?.getAttribute("aria-selected") !== "true") throw new Error(`Nhóm ${section} đã thay đổi khi đang đọc`);
+    const read = menuItemsIn(current);
+    for (const item of read) items.set(JSON.stringify([item.name, item.price, item.description]), item);
+    const nextSignature = JSON.stringify(read);
+    const bottom = current.scrollTop + current.clientHeight >= current.scrollHeight - 2;
+    stableBottom = bottom && nextSignature === signature ? stableBottom + 1 : 0;
+    if (stableBottom >= 2 && items.size) return [...items.values()];
+    signature = nextSignature;
+    if (!bottom) current.scrollTop += Math.max(200, current.clientHeight * 0.8);
+  }
+  throw new Error(`Chưa đọc hết nhóm ${section}`);
+}
 
 /**
  * Thu thập thực đơn dạng chữ (Menu)
@@ -125,24 +166,19 @@ async function collectMenu() {
     }
     steps.push({ action: "click_tab", label: "Thực đơn" });
 
-    const lists = Array.from(main.querySelectorAll('[role="tablist"]'));
-    const chips = lists.length > 1
-      ? Array.from(lists[lists.length - 1].querySelectorAll('[role="tab"]')).filter((c) => !/^(tổng\s*quan|overview)$/i.test(norm(c.getAttribute("aria-label") || c.innerText)))
-      : [];
+    // Thanh nhóm món tải sau tab chính; không đọc trạng thái đang dựng như thực đơn rỗng.
+    await waitFor(() => window.__diabaStop?.menu || menuTabs().length > 0
+      || menuItemsIn(menuRegion(placePane())).some(item => item.price), 12000);
+    if (window.__diabaStop?.menu) throw new Error("Chưa tải xong thực đơn");
+    const chips = menuTabs().map(c => norm(c.getAttribute("aria-label") || c.innerText));
     const categories = [];
 
     if (chips.length) {
       for (let i = 0; i < chips.length; i++) {
-        if (window.__diabaStop?.menu) break;
-        const chip = chips[i];
-        const section = norm(chip.getAttribute("aria-label") || chip.innerText) || "Thực đơn";
+        if (window.__diabaStop?.menu) throw new Error("Chưa đọc hết thực đơn");
+        const section = chips[i];
         reportProgress("menu", "running", `Đọc nhóm ${i + 1}/${chips.length}: ${section}`);
-        const before = norm(menuRegion(placePane() || main)?.innerText);
-        chip.click();
-        await waitFor(() => chip.getAttribute("aria-selected") === "true", 3000);
-        await waitFor(() => norm(menuRegion(placePane() || main)?.innerText) !== before, 2500);
-        await wait(400);
-        const items = menuItemsIn(menuRegion(placePane() || main));
+        const items = await readMenuGroup(section);
         steps.push({ action: "read_menu_section", section, items: items.length });
         if (items.length) categories.push({ section, items });
       }
@@ -193,7 +229,7 @@ function headingBefore(el, main) {
 
 // aria-label của tiện ích trên Maps: "Có …", "Không có …", "Phục vụ …", "Bán …", "Chấp nhận …" (hoặc tiếng Anh "Has …", "No …", "Serves …").
 var ATTR_ARIA_RE = /^(có|không|chưa|phục vụ|bán|chấp nhận|nhận|cho phép|thích hợp|phù hợp|dành cho|has|have|no|not|serves|accepts|offers|doesn't|does not|good for|free|paid)\b/i;
-var ATTR_NEGATIVE_RE = /^(không|chưa|no|not|doesn't|does not)\b/i;
+var ATTR_NEGATIVE_RE = /^(không|chưa|no|not|doesn['’]t|does not)\b|\b(?:not available|unavailable)\s*$/i;
 
 /** Danh sách tiện ích trên tab Giới thiệu: ưu tiên li > [aria-label]; giao diện khác thì quét mọi [aria-label] dạng "Có …/Không có …". */
 function attributeItems(main) {
@@ -300,13 +336,17 @@ var reportProgress = (section, status, detail, diag) => {
 var SECTION_TIMEOUT_MS = { menu: 90000, attributes: 40000, special_hours: 30000 };
 // Hạn của AI agent mỗi mục (gồm cả thời gian chờ quota theo phút). Chỉ để chặn treo vô hạn.
 var AGENT_BUDGET_MS = { menu: 10 * 60000, attributes: 5 * 60000, special_hours: 4 * 60000 };
-var withDeadline = (stopKey, promise, ms) => Promise.race([
-  promise,
-  wait(ms).then(() => {
-    window.__diabaStop = { ...(window.__diabaStop || {}), [stopKey]: true };
-    return { ok: false, timedOut: true, error: `Quá ${Math.round(ms / 1000)}s chưa xong` };
-  }),
-]);
+var withDeadline = async (stopKey, promise, ms) => {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise(resolve => {
+      timer = setTimeout(() => {
+        window.__diabaStop = { ...(window.__diabaStop || {}), [stopKey]: true };
+        resolve({ ok: false, timedOut: true, error: `Quá ${Math.round(ms / 1000)}s chưa xong` });
+      }, ms);
+    })]);
+  } finally { clearTimeout(timer); }
+};
 
 /** Script trước; script lỗi / ra 0 / hết giờ → AI agent làm; script kết luận "không có" → AI kiểm lại. */
 async function collectSection(section, collect) {

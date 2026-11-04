@@ -5,6 +5,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "n
 import { join, relative, sep } from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SRC = join(ROOT, "extension");
@@ -44,6 +45,14 @@ const walk = (dir) => {
   }
 };
 walk(SRC);
+
+// Không tạo release nếu thiếu tài nguyên chạy thật của extension.
+for (const file of ["ai-fallback.js", "content.js", "background.js", "popup.js", "options.js"]) {
+  const source = readFileSync(join(SRC, file), "utf8");
+  if (!source.trim()) throw new Error(`Tệp rỗng: ${file}`);
+  new Script(source, { filename: file });
+}
+for (const file of ["popup.html", "options.html"]) readFileSync(join(SRC, file));
 
 const locals = [];
 const centrals = [];

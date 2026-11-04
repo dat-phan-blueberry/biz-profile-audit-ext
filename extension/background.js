@@ -5,6 +5,30 @@
 
 // Version duy nhất ở manifest.json (tag release ext-vX.Y.Z phải khớp).
 const EXTENSION_VERSION = chrome.runtime.getManifest().version;
+const CONTENT_SCRIPT_FILES = ["ai-fallback.js", "content.js"];
+const REPAIR_MESSAGE = "Bản cài Địa Bạ bị thiếu hoặc không đọc được tệp. Hãy tải lại bản mới, giải nén vào thư mục cố định rồi cài lại tiện ích.";
+
+async function installationHealth() {
+  const missing = [];
+  for (const file of CONTENT_SCRIPT_FILES) {
+    try {
+      const response = await fetch(chrome.runtime.getURL(file), { cache: "no-store" });
+      if (!response.ok || !(await response.text()).trim()) missing.push(file);
+    } catch { missing.push(file); }
+  }
+  return { healthy: missing.length === 0, missing };
+}
+
+async function injectCollector(tabId) {
+  const health = await installationHealth();
+  if (!health.healthy) throw new Error(REPAIR_MESSAGE);
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES });
+  } catch (error) {
+    if (/Could not load file/i.test(error.message)) throw new Error(REPAIR_MESSAGE);
+    throw error;
+  }
+}
 
 // Tiện ích chờ thời gian
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -83,10 +107,7 @@ async function collectFromMapsUrl(mapsUrl, missing = ["menu", "attributes", "spe
 
     // 3. Inject content script vào tab
     steps.push({ action: "inject_script", tabId: tab.id });
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      files: ["ai-fallback.js", "content.js"],
-    });
+    await injectCollector(tab.id);
 
     await wait(500);
 
@@ -189,8 +210,8 @@ chrome.runtime.onConnectExternal.addListener((port) => {
 chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
   // Lệnh ping kiểm tra extension đã cài chưa
   if (message.type === "diaba:ping") {
-    sendResponse({ ok: true, version: EXTENSION_VERSION });
-    return false;
+    installationHealth().then(health => sendResponse({ ok: true, version: EXTENSION_VERSION, ...health }));
+    return true;
   }
 
   // Lệnh thu thập thông tin còn thiếu từ Google Maps
@@ -278,10 +299,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         // Đảm bảo content script đã được nạp
-        await chrome.scripting.executeScript({
-          target: { tabId: activeTab.id },
-          files: ["ai-fallback.js", "content.js"],
-        });
+        await injectCollector(activeTab.id);
 
         const res = await chrome.tabs.sendMessage(activeTab.id, {
           type: "COLLECT_DATA",

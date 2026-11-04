@@ -99,6 +99,19 @@ function agentRoot() {
   return document.querySelector('div[role="main"]') || document.body;
 }
 
+/** Tab nhóm là bằng chứng phạm vi cần đọc; không tính món nổi bật ở Tổng quan. */
+function agentMenuState() {
+  const lists = Array.from(agentRoot().querySelectorAll('[role="tablist"]'));
+  const tabs = lists.slice(1).flatMap(list => Array.from(list.querySelectorAll('[role="tab"]')))
+    .filter(tab => !/^(tong quan|overview)$/.test(agentFold(tab.getAttribute("aria-label") || tab.innerText)));
+  const label = tab => agentNorm(tab.getAttribute("aria-label") || tab.innerText);
+  const selected = tabs.find(tab => tab.getAttribute("aria-selected") === "true");
+  const region = Array.from(agentRoot().querySelectorAll('[role="region"]'))
+    .find(el => /menu|thuc don/.test(agentFold(el.getAttribute("aria-label"))));
+  const blocks = selected && region ? Array.from(region.children).map(el => el.innerText?.trim()).filter(Boolean) : [];
+  return { groups: tabs.map(label), selected: selected ? label(selected) : "", blocks };
+}
+
 function agentSnapshot() {
   const refs = new Map();
   const actions = [];
@@ -194,8 +207,13 @@ var AGENT_GOALS = {
   },
 };
 
+var AGENT_SYSTEM_EXTRACT = `Bạn trích dữ liệu có cấu trúc từ nội dung trang Google Maps (đã chụp thành dòng chữ; "[eN] ..." là nút, "# ..." là tiêu đề, "(aria: ...)" là nhãn trợ năng). Chỉ trích thứ CÓ trong nội dung, không bịa. Trả về đúng một JSON object.`;
+
 async function agentExtract(ctx, text, label) {
   const g = AGENT_GOALS[ctx.section];
+  // Thực đơn có thẻ món tách sẵn → đọc theo từng thẻ, không chẻ một món ra hai lượt.
+  const blocks = ctx.section === "menu" ? agentMenuState().blocks : [];
+  if (blocks.length) return agentExtractMenuBlocks(ctx, blocks, label);
   const chunks = [];
   let cur = "";
   for (const line of text.split("\n")) {
@@ -207,7 +225,7 @@ async function agentExtract(ctx, text, label) {
   for (let i = 0; i < chunks.length; i++) {
     ctx.progress(`AI đọc nội dung${label ? ` "${label}"` : ""} ${chunks.length > 1 ? `(${i + 1}/${chunks.length})` : ""}…`);
     const r = await agentLlm(ctx, [
-      { role: "system", content: `Bạn trích dữ liệu có cấu trúc từ nội dung trang Google Maps (đã chụp thành dòng chữ; "[eN] ..." là nút, "# ..." là tiêu đề, "(aria: ...)" là nhãn trợ năng). Chỉ trích thứ CÓ trong nội dung, không bịa. Trả về đúng một JSON object.\n${g.extract}` },
+      { role: "system", content: `${AGENT_SYSTEM_EXTRACT}\n${g.extract}` },
       { role: "user", content: `${label ? `Nhóm đang hiển thị: ${label}\n` : ""}Nội dung:\n${chunks[i]}` },
     ], ctx.section === "menu" ? 3500 : 2500);
     if (Array.isArray(r?.items)) out.items.push(...r.items);
@@ -215,6 +233,67 @@ async function agentExtract(ctx, text, label) {
     if (r?.hoursTableSeen) out.hoursTableSeen = true;
   }
   return out;
+}
+
+var AGENT_MENU_BLOCK_EXTRACT = 'Mỗi khối [Món N]…[/Món] là đúng MỘT món ăn/đồ uống. Với MỌI khối, trả một phần tử. JSON: {"items":[{"index":N,"name":"tên món đúng như hiển thị (giữ mã F01/F02 nếu có, không dịch/viết lại)","description":"mô tả nếu có","price":"giá đúng như hiển thị, không có thì \\"\\""}]}. Mô tả và bản dịch trong cùng khối thuộc món đó, không phải món riêng.';
+
+/**
+ * Thẻ món chỉ có một dòng và không có giá là tiêu đề phụ, không phải món — loại trước khi giao AI,
+ * để AI không có quyền tự bỏ qua thẻ món.
+ */
+function agentMenuDishBlocks(blocks) {
+  const priceRe = typeof MENU_PRICE_RE !== "undefined" ? MENU_PRICE_RE : null;
+  return blocks.map((text, index) => ({ index, text, lines: text.split("\n").map(agentNorm).filter(Boolean) }))
+    .filter(b => b.lines.length > 1 || (priceRe && b.lines.some(l => priceRe.test(l))));
+}
+
+/** Chỉ nhận món khi tên/giá/mô tả AI trả về có thật trong đúng thẻ được đánh số. */
+function agentMenuBlockItem(block, item) {
+  const fold = agentFold(block.text);
+  const name = agentNorm(item?.name);
+  if (!name || !fold.includes(agentFold(name))) return null;
+  const priceRe = typeof MENU_PRICE_RE !== "undefined" ? MENU_PRICE_RE : null;
+  let price = agentNorm(item?.price);
+  if (price && !fold.includes(agentFold(price))) price = "";
+  if (!price && priceRe) price = block.lines.find(l => l !== name && priceRe.test(l)) || "";
+  let description = agentNorm(item?.description);
+  if (!description || !fold.includes(agentFold(description))) {
+    description = block.lines.filter(l => l !== name && l !== price).join(" ");
+  }
+  return { name, price, description };
+}
+
+/** Ánh xạ theo số thứ tự thẻ: món trùng tên (cùng nhãn rượu khác giống nho…) không bị gộp hay loại. */
+async function agentExtractMenuBlocks(ctx, blocks, label) {
+  const dishes = agentMenuDishBlocks(blocks);
+  const found = new Map();
+  // Lượt 2 chỉ gửi lại những thẻ AI bỏ sót ở lượt 1, không đọc lại cả nhóm.
+  for (let pass = 0; pass < 2 && found.size < dishes.length; pass++) {
+    const pending = dishes.filter(d => !found.has(d.index));
+    const chunks = [];
+    let cur = "";
+    for (const d of pending) {
+      const unit = `[Món ${d.index + 1}]\n${d.text}\n[/Món]\n`;
+      if (cur.length + unit.length > AGENT_EXTRACT_CHUNK && cur) { chunks.push(cur); cur = ""; }
+      cur += unit;
+    }
+    if (cur) chunks.push(cur);
+    for (let i = 0; i < chunks.length; i++) {
+      ctx.progress(`AI đọc nhóm${label ? ` "${label}"` : ""}${chunks.length > 1 ? ` (${i + 1}/${chunks.length})` : ""}…`);
+      const r = await agentLlm(ctx, [
+        { role: "system", content: `${AGENT_SYSTEM_EXTRACT}\n${AGENT_MENU_BLOCK_EXTRACT}` },
+        { role: "user", content: `${label ? `Nhóm đang hiển thị: ${label}\n` : ""}Nội dung:\n${chunks[i]}` },
+      ], 3500);
+      for (const item of Array.isArray(r?.items) ? r.items : []) {
+        const block = pending.find(d => d.index === Number(item?.index) - 1);
+        if (!block || found.has(block.index)) continue;
+        const dish = agentMenuBlockItem(block, item);
+        if (dish) found.set(block.index, dish);
+      }
+    }
+  }
+  const items = [...found.keys()].sort((a, b) => a - b).map(i => found.get(i));
+  return { items, special: [], hoursTableSeen: false, __complete: found.size === dishes.length, __missing: dishes.length - found.size };
 }
 
 /* ---------- Gộp & kiểm kết quả ---------- */
@@ -226,8 +305,9 @@ function agentMerge(ctx, extracted, label) {
     const list = ctx.menu.get(key) || [];
     for (const it of extracted.items) {
       const name = agentNorm(it?.name);
-      if (!name || list.some((x) => x.name === name && x.price === agentNorm(it.price))) continue;
-      list.push({ name, description: agentNorm(it.description), price: agentNorm(it.price) });
+      const price = agentNorm(it.price), description = agentNorm(it.description);
+      if (!name || list.some((x) => x.name === name && x.price === price && x.description === description)) continue;
+      list.push({ name, description, price });
     }
     if (list.length) ctx.menu.set(key, list);
     return extracted.items.length;
@@ -267,6 +347,10 @@ function agentClickedTab(ctx) {
 function agentVerdict(ctx, snap) {
   const tabExists = Array.from(snap.refs.values()).some((el) => AGENT_GOALS[ctx.section].tabHint.test(agentFold(el.getAttribute("aria-label") || el.innerText)));
   if (ctx.section === "menu") {
+    const groups = agentMenuState().groups;
+    for (const group of groups) ctx.expectedMenuGroups.add(group);
+    const missing = [...ctx.expectedMenuGroups].filter(group => !ctx.readMenuGroups.has(group));
+    if (missing.length) return { feedback: `Chưa đọc đủ các nhóm: ${missing.join(", ")}. Đọc từng nhóm còn thiếu, không kết thúc với thực đơn dở.` };
     const cats = Array.from(ctx.menu, ([section, items]) => ({ section, items }));
     const items = cats.flatMap((c) => c.items);
     if (items.length) {
@@ -315,7 +399,7 @@ async function runAiAgent(section, opts = {}) {
   const stopKey = `ai:${section}`;
   const ctx = {
     section, step: 0, calls: 0, attempts: 0, reads: 0, seen: "", clicked: [], log: [],
-    menu: new Map(), attrs: new Map(), special: [], hoursSeen: false,
+    menu: new Map(), expectedMenuGroups: new Set(), readMenuGroups: new Set(), attrs: new Map(), special: [], hoursSeen: false,
     progress: (detail) => { if (typeof reportProgress === "function") reportProgress(section, "running", detail); },
     checkStop: () => { if (window.__diabaStop?.[stopKey]) throw agentError("Dừng vì hết thời gian của phiên", "stopped"); },
   };
@@ -328,6 +412,7 @@ async function runAiAgent(section, opts = {}) {
     for (ctx.step = 1; ctx.step <= AGENT_MAX_STEPS; ctx.step++) {
       ctx.checkStop();
       const snap = agentSnapshot();
+      if (section === "menu") for (const group of agentMenuState().groups) ctx.expectedMenuGroups.add(group);
       if (snap.fold !== lastFold) { textOffset = 0; lastFold = snap.fold; }
       const preview = snap.text.slice(textOffset, textOffset + AGENT_TEXT_PREVIEW);
       const summary = section === "menu"
@@ -368,15 +453,37 @@ async function runAiAgent(section, opts = {}) {
             let el = orig?.isConnected ? orig : null;
             if (!el && name) el = Array.from(agentSnapshot().refs.values()).find((e) => agentNorm(e.getAttribute("aria-label") || e.innerText) === name) || null;
             if (!el) { ctx.log.push(`không thấy ${targets[i]}`); continue; }
-            label = label || name.slice(0, 60);
+            label = name || label;
             ctx.progress(`AI đọc nhóm ${i + 1}/${targets.length}: ${label}`);
             await agentClick(ctx, el);
             ctx.clicked.push(label);
           }
+          if (section === "menu") {
+            // Maps đổi tab bất đồng bộ: chờ đúng nhóm được chọn, không đọc nội dung của nhóm trước.
+            let state = agentMenuState();
+            for (let t = 0; t < 20 && state.groups.length && targets[i] && state.selected !== label; t++) {
+              await agentSleep(250);
+              ctx.checkStop();
+              state = agentMenuState();
+            }
+            for (const group of state.groups) ctx.expectedMenuGroups.add(group);
+            if (state.groups.length && (!state.selected || (targets[i] && state.selected !== label))) {
+              ctx.log.push(`chưa mở được nhóm "${label || "?"}"`);
+              feedback = `Nhóm "${label || "?"}" chưa được mở nên chưa đọc. Bấm đúng tab nhóm đó rồi đọc lại.`;
+              continue;
+            }
+            label = state.selected || label;
+          }
           const now = agentSnapshot();
           const extracted = await agentExtract(ctx, now.text, label);
+          if (extracted.__complete === false) {
+            ctx.log.push(`nhóm "${label}" còn ${extracted.__missing} món chưa trích được`);
+            feedback = `Nhóm "${label}" còn ${extracted.__missing} món chưa trích được. Đọc lại nhóm này.`;
+            continue;
+          }
           extracted.__source = now.text;
           const got = agentMerge(ctx, extracted, label || (section === "menu" ? "Thực đơn" : ""));
+          if (section === "menu" && (got > 0 || extracted.__complete) && ctx.expectedMenuGroups.has(label)) ctx.readMenuGroups.add(label);
           total += got;
           ctx.log.push(`đọc${label ? ` "${label}"` : ""} → ${got} mục`);
         }
@@ -384,6 +491,7 @@ async function runAiAgent(section, opts = {}) {
         if (total > 0 && (section !== "menu" || act === "read_each")) {
           const v = agentVerdict(ctx, agentSnapshot());
           if (v.data) return { ok: true, source: "ai", data: v.data, detail: v.detail, steps: ctx.log };
+          if (!feedback) feedback = v.feedback;
         }
         if (section === "special_hours" && ctx.hoursSeen) {
           const v = agentVerdict(ctx, agentSnapshot());
@@ -420,11 +528,7 @@ async function runAiAgent(section, opts = {}) {
     if (v.data) return { ok: true, source: "ai", data: v.data, detail: v.detail, steps: ctx.log };
     return { ok: false, source: "ai", error: `AI chưa xong sau ${AGENT_MAX_STEPS} bước (${v.feedback})`, steps: ctx.log };
   } catch (err) {
-    // Trả phần đã đọc được nếu đủ điều kiện (vd: hết quota giữa chừng nhưng đã có dữ liệu hợp lệ).
-    const v = agentVerdict(ctx, agentSnapshot());
-    if (v.data && (ctx.menu.size || ctx.attrs.size || ctx.hoursSeen)) {
-      return { ok: true, source: "ai", data: v.data, detail: `${v.detail} — dừng sớm: ${err.message}`, steps: ctx.log };
-    }
+    // Quota/hủy/lỗi giữa chừng không phải bằng chứng đã thu thập xong.
     return { ok: false, source: "ai", error: err.message, errorKind: err.kind, steps: ctx.log };
   }
 }
