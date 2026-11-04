@@ -453,6 +453,8 @@ async function runAiAgent(section, opts = {}) {
             let el = orig?.isConnected ? orig : null;
             if (!el && name) el = Array.from(agentSnapshot().refs.values()).find((e) => agentNorm(e.getAttribute("aria-label") || e.innerText) === name) || null;
             if (!el) { ctx.log.push(`không thấy ${targets[i]}`); continue; }
+            // Nhóm đã đọc đủ thì không bấm/gọi AI lại — AI hay read_each cả danh sách khi chỉ thiếu vài nhóm.
+            if (section === "menu" && ctx.readMenuGroups.has(name)) continue;
             label = name || label;
             ctx.progress(`AI đọc nhóm ${i + 1}/${targets.length}: ${label}`);
             await agentClick(ctx, el);

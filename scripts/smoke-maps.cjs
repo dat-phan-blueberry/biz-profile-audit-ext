@@ -35,7 +35,7 @@ window.__diabaContentLoaded = true; window.__diabaStop = {};
 ${agent}
 ${content}
 reportProgress = (section, status, detail) => console.log("[progress]", section, status, detail || "");
-window.__diabaSmoke = { collectMenu, collectAttributes, collectSpecialHours, runAiAgent };
+window.__diabaSmoke = { collectMenu, collectAttributes, collectSpecialHours, runAiAgent, withDeadline, SECTION_TIMEOUT_MS };
 })();`;
 
 function gatewayEnv() {
@@ -69,7 +69,13 @@ const count = {
 (async () => {
   const ctx = await chromium.launchPersistentContext(PROFILE, { executablePath: CHROME, headless: false, viewport: { width: 1300, height: 900 }, locale: "vi-VN" });
   const page = ctx.pages()[0] || await ctx.newPage();
-  if (SLOW) await (await ctx.newCDPSession(page)).send("Emulation.setCPUThrottlingRate", { rate: 4 });
+  if (SLOW) {
+    // Giả máy sale: CPU chậm x4 + mạng 4G yếu (trễ 300ms, ~1,5 Mbps).
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+    await cdp.send("Network.enable");
+    await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 300, downloadThroughput: 190000, uploadThroughput: 90000 });
+  }
   let aiCalls = 0;
   if (AI) {
     const gw = gatewayEnv();
@@ -93,10 +99,14 @@ const count = {
     const t0 = Date.now();
     await openPlace(page, p.query);
     const s = await page.evaluate(async () => {
-      const { collectMenu, collectAttributes, collectSpecialHours } = window.__diabaSmoke;
-      const menu = await collectMenu();
-      const attributes = await collectAttributes();
-      const special_hours = await collectSpecialHours();
+      const { collectMenu, collectAttributes, collectSpecialHours, withDeadline, SECTION_TIMEOUT_MS } = window.__diabaSmoke;
+      // Cùng hạn thời gian như khi sale bấm thu thập (collectSection) — script bị cắt ở đây thì trên máy sale sẽ chuyển sang AI.
+      const timed = (section, run) => withDeadline(section, run(), SECTION_TIMEOUT_MS[section], { idle: true });
+      const m0 = Date.now();
+      const menu = await timed("menu", collectMenu);
+      menu.detail = `${menu.detail || menu.error || ""} [${Math.round((Date.now() - m0) / 1000)}s]`;
+      const attributes = await timed("attributes", collectAttributes);
+      const special_hours = await timed("special_hours", collectSpecialHours);
       const pick = (r) => ({ ok: r.ok && !r.needsAi, data: r.data, detail: r.detail || r.error || "", verify: !!r.verify });
       return { menu: pick(menu), attributes: pick(attributes), special_hours: pick(special_hours), diag: attributes.diag || menu.diag };
     });
@@ -132,6 +142,6 @@ const count = {
   }
   await ctx.close();
   const failed = rows.filter((r) => !r.ok).length;
-  console.log(`\n${rows.length - failed}/${rows.length} quán đạt${SLOW ? " (CPU chậm x4)" : ""}${AI ? ` — AI agent, ${aiCalls} lượt AI` : ""}`);
+  console.log(`\n${rows.length - failed}/${rows.length} quán đạt${SLOW ? " (CPU chậm x4, mạng yếu)" : ""}${AI ? ` — AI agent, ${aiCalls} lượt AI` : ""}`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("Smoke test lỗi:", e.message); process.exit(1); });

@@ -140,7 +140,9 @@ async function readMenuGroup(section) {
     const current = menuRegion(placePane());
     if (!current || findTab()?.getAttribute("aria-selected") !== "true") throw new Error(`Nhóm ${section} đã thay đổi khi đang đọc`);
     const read = menuItemsIn(current);
+    const before = items.size;
     for (const item of read) items.set(JSON.stringify([item.name, item.price, item.description]), item);
+    if (items.size > before) markProgress("menu");
     const nextSignature = JSON.stringify(read);
     const bottom = current.scrollTop + current.clientHeight >= current.scrollHeight - 2;
     stableBottom = bottom && nextSignature === signature ? stableBottom + 1 : 0;
@@ -179,6 +181,7 @@ async function collectMenu() {
         const section = chips[i];
         reportProgress("menu", "running", `Đọc nhóm ${i + 1}/${chips.length}: ${section}`);
         const items = await readMenuGroup(section);
+        markProgress("menu");
         steps.push({ action: "read_menu_section", section, items: items.length });
         if (items.length) categories.push({ section, items });
       }
@@ -332,18 +335,27 @@ async function collectSpecialHours() {
 var reportProgress = (section, status, detail, diag) => {
   try { chrome.runtime.sendMessage({ type: "diaba:progress", section, status, detail, diag }); } catch { /* background đã đóng */ }
 };
-// Hạn của script (đường tắt) — hết hạn thì giao cho AI agent, không coi là lỗi.
+// Hạn của script (đường tắt) tính theo lúc ĐỨNG YÊN: còn đọc thêm được nhóm/món thì chưa cắt —
+// thực đơn nhiều nhóm trên máy/mạng chậm không bị bỏ dở rồi bắt AI làm lại từ đầu. Hết hạn thì giao cho AI agent.
 var SECTION_TIMEOUT_MS = { menu: 90000, attributes: 40000, special_hours: 30000 };
+// Chặn treo tuyệt đối của script dù vẫn báo tiến triển.
+var SCRIPT_MAX_MS = 10 * 60000;
 // Hạn của AI agent mỗi mục (gồm cả thời gian chờ quota theo phút). Chỉ để chặn treo vô hạn.
 var AGENT_BUDGET_MS = { menu: 10 * 60000, attributes: 5 * 60000, special_hours: 4 * 60000 };
-var withDeadline = async (stopKey, promise, ms) => {
+var markProgress = (section) => { window.__diabaProgressAt = { ...(window.__diabaProgressAt || {}), [section]: Date.now() }; };
+var withDeadline = async (stopKey, promise, ms, { idle = false } = {}) => {
   let timer;
+  const started = Date.now();
   try {
     return await Promise.race([promise, new Promise(resolve => {
-      timer = setTimeout(() => {
+      const check = () => {
+        const last = idle ? Math.max(started, window.__diabaProgressAt?.[stopKey] || 0) : started;
+        const left = Math.min(last + ms, idle ? started + SCRIPT_MAX_MS : Infinity) - Date.now();
+        if (left > 0) { timer = setTimeout(check, Math.min(left, 1000)); return; }
         window.__diabaStop = { ...(window.__diabaStop || {}), [stopKey]: true };
-        resolve({ ok: false, timedOut: true, error: `Quá ${Math.round(ms / 1000)}s chưa xong` });
-      }, ms);
+        resolve({ ok: false, timedOut: true, error: idle ? `Quá ${Math.round(ms / 1000)}s không đọc thêm được` : `Quá ${Math.round(ms / 1000)}s chưa xong` });
+      };
+      check();
     })]);
   } finally { clearTimeout(timer); }
 };
@@ -355,7 +367,7 @@ async function collectSection(section, collect) {
   reportProgress(section, "running", forceAi ? "Kiểm thử AI: bỏ qua script…" : "Script đang đọc trang…");
   const script = forceAi
     ? { ok: false, needsAi: true, error: "kiểm thử AI (script bị tắt)", steps: [] }
-    : await withDeadline(section, collect(), SECTION_TIMEOUT_MS[section]);
+    : await withDeadline(section, collect(), SECTION_TIMEOUT_MS[section], { idle: true });
   const scriptOk = script.ok && script.data && !script.needsAi;
   if (scriptOk && !script.verify) return script;
   if (typeof runAiAgent !== "function") return scriptOk ? script : { ...script, diag: script.diag || diagnose(section) };

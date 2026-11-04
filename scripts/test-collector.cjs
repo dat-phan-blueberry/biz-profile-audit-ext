@@ -82,5 +82,50 @@ const shell = (tabs, items) => `<div role="main"><div role="tablist"><button rol
     });
     assert.equal(merged, 2);
     console.log('PASS: gộp kết quả AI không làm mất món trùng tên.');
+
+    // Vòng lặp production 04/11: còn thiếu một nhóm thì AI read_each lại CẢ danh sách → mỗi vòng đọc lại mọi nhóm tới hết hạn.
+    const dish = (name, price) => `<div class="g"><article><div class="fontBodyMedium">${name}</div><div>Mô tả ${name}</div><h2>${price}</h2></article></div>`;
+    await page.setContent(shell('<button role="tab" aria-selected="true">WHITES</button><button role="tab" aria-selected="false">REDS</button>', dish('CHABLIS', '150 ₫')));
+    await page.evaluate(([w, r]) => {
+      const groups = { WHITES: w, REDS: r };
+      document.querySelectorAll('[role=tablist]')[1].querySelectorAll('[role=tab]').forEach(tab => tab.addEventListener('click', () => setTimeout(() => {
+        document.querySelectorAll('[role=tablist]')[1].querySelectorAll('[role=tab]').forEach(t => t.setAttribute('aria-selected', String(t === tab)));
+        document.querySelector('[role=region]').innerHTML = groups[tab.textContent];
+      }, 200)));
+    }, [dish('CHABLIS', '150 ₫'), dish('MIOPASSO', '900 ₫')]);
+    const loop = await page.evaluate(`window.__diabaContentLoaded=true;window.__diabaStop={};\n${aiSource}\n${source}\nreportProgress=()=>{};
+      (async () => {
+        const extracted = { WHITES: 0, REDS: 0 };
+        let steps = 0;
+        agentLlm = async (ctx, messages) => {
+          const user = messages[messages.length - 1].content;
+          if (messages[0].content.includes('[Món N]')) {
+            const group = /Nhóm đang hiển thị: (\\w+)/.exec(user)[1];
+            extracted[group]++;
+            if (group === 'REDS' && extracted.REDS <= 2) return { items: [] };
+            const name = group === 'REDS' ? 'MIOPASSO' : 'CHABLIS';
+            return { items: [{ index: 1, name, price: group === 'REDS' ? '900 ₫' : '150 ₫' }] };
+          }
+          steps++;
+          const ref = label => new RegExp('\\\\[(e\\\\d+)\\\\][^\\\\n]*"' + label + '"').exec(user)[1];
+          return steps > 4 ? { action: 'finish' } : { action: 'read_each', refs: [ref('WHITES'), ref('REDS')], labels: ['WHITES', 'REDS'] };
+        };
+        const res = await runAiAgent('menu');
+        return { ok: res.ok, detail: res.detail, error: res.error, extracted, steps };
+      })()`);
+    assert.equal(loop.ok, true, loop.error);
+    assert.deepEqual(loop.extracted, { WHITES: 1, REDS: 3 }, 'nhóm đã đủ không được đọc lại');
+    console.log('PASS: AI chỉ đọc lại nhóm còn thiếu, không lặp lại cả thực đơn.');
+
+    // Script còn tiến triển thì không bị cắt dù tổng thời gian vượt hạn; đứng yên quá hạn thì mới giao AI.
+    const deadline = await page.evaluate(async () => {
+      const busy = (async () => { for (let i = 0; i < 6; i++) { await wait(500); markProgress('menu'); } return { ok: true }; })();
+      const progressing = await withDeadline('menu', busy, 1500, { idle: true });
+      const stuck = await withDeadline('attributes', new Promise(() => {}), 1500, { idle: true });
+      return { progressing, stuck };
+    });
+    assert.deepEqual(deadline.progressing, { ok: true });
+    assert.equal(deadline.stuck.timedOut, true);
+    console.log('PASS: script còn đọc thêm được thì không bị cắt giữa chừng; đứng yên quá hạn mới chuyển AI.');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
