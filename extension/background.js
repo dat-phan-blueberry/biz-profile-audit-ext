@@ -57,6 +57,19 @@ async function getGatewayConfig() {
 }
 
 /**
+ * Kéo tab đang thu thập (kèm cửa sổ chứa nó) lên trước. Cửa sổ bị che kín/thu nhỏ thì trình duyệt coi tab là
+ * "ẩn": Maps ngừng vẽ, bấm nhóm món không đổi nội dung. Không có người nhìn thì phải tự bật lên.
+ */
+async function bringCollectTabToFront(tab) {
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+  } catch {
+    // Tab/cửa sổ vừa bị đóng — không còn gì để bật.
+  }
+}
+
+/**
  * Chờ tab tải xong hoàn toàn (status === "complete") kèm timeout
  */
 function waitForTabLoad(tabId, timeoutMs = 20000) {
@@ -104,6 +117,8 @@ async function collectFromMapsUrl(mapsUrl, missing = ["menu", "attributes", "spe
     });
     progressByTab.set(tab.id, onProgress);
     if (askLlm) llmByTab.set(tab.id, askLlm);
+    // Cửa sổ Chrome đang bị che kín/thu nhỏ thì tab mới vẫn "ẩn" với trình duyệt: Maps không vẽ, đọc không được.
+    if (tab.windowId != null) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
 
     // 2. Chờ trang tải hoàn tất
     await waitForTabLoad(tab.id);
@@ -255,6 +270,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "diaba:progress") {
     const relay = sender.tab && progressByTab.get(sender.tab.id);
     if (relay) relay({ stage: "section", section: message.section, status: message.status, detail: message.detail, diag: message.diag });
+    return false;
+  }
+
+  // Tab thu thập bị ẩn (sale chuyển sang app khác) → trình duyệt ngừng vẽ, script phải chờ vô hạn.
+  // Kéo tab đang thu thập cùng cửa sổ chứa nó lên trước để Maps vẽ lại và đọc tiếp.
+  if (message.type === "diaba:focus") {
+    const tab = sender.tab;
+    if (tab && progressByTab.has(tab.id)) bringCollectTabToFront(tab);
     return false;
   }
 

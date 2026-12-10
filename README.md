@@ -69,3 +69,4 @@ Mục nào lỗi, web hiện nút **Sao chép chẩn đoán** (quán, bản exte
 - **Yêu cầu đăng nhập**: Trình duyệt phải được đăng nhập tài khoản Google để Google Maps mở đầy đủ tab Menu và tab Giới thiệu.
 - **Thực đơn dạng ảnh**: Một số nhà hàng chỉ đăng ảnh chụp menu mà không nhập text menu vào hệ thống Google Business -> Extension sẽ ghi nhận `menuPhotosOnly: true` thay vì tạo thực đơn giả.
 - **Tốc độ mạng**: Google Maps là Single Page Application nặng, khi mở tab ngầm cần đợi vài giây để DOM hydrate hoàn chỉnh trước khi bóc tách.
+- **Tab Maps phải nhìn thấy được**: trình duyệt ngừng vẽ tab bị ẩn (chuyển sang tab khác, cửa sổ bị che kín hoặc thu nhỏ) nên Maps đọc không được. Extension tự kéo tab Maps lên một lần khi bị ẩn; ẩn liên tục quá 45 giây thì báo lỗi rõ ràng để sale thu thập lại, không treo.

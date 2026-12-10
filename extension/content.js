@@ -21,12 +21,35 @@ var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Trang ẩn (tab nền, cửa sổ Maps bị che kín/thu nhỏ) thì trình duyệt ngừng vẽ: bấm nhóm món không đổi nội dung,
  * script báo "chưa tải xong" còn AI bấm lặp mãi (tái hiện trên Chrome thật 04/11). Tạm dừng tới khi hiện lại —
  * không tính vào hạn, không gọi AI, không đọc trang đứng hình. Trả về số ms đã chờ.
+ *
+ * 10/12: để nguyên không ai nhìn thì tab Maps bị che kín (sale chuyển sang app khác), trình duyệt coi là ẩn và
+ * lần chờ này không bao giờ kết thúc — nhìn như treo. Giờ tự nhờ background kéo tab Maps lên một lần, và ẩn
+ * quá lâu thì báo lỗi rõ ràng thay vì treo tới hạn 20 phút của cả phiên.
  */
+var PAUSE_NUDGE_MS = 1500; // ẩn tới mức này thì nhờ background bật tab Maps lên
+var PAUSE_MAX_MS = 45000; // ẩn liên tục quá lâu → báo lỗi, không treo
+
 async function diabaWaitVisible(section) {
   if (document.visibilityState !== "hidden") return 0;
   const t0 = Date.now();
-  reportProgress(section, "running", "Tạm dừng: tab Google Maps đang bị ẩn. Hãy mở lại tab Google Maps và giữ nguyên tới khi xong.");
+  let nudged = false;
+  let reportedAt = 0;
+  reportProgress(section, "running", "Tạm dừng: tab Google Maps đang bị ẩn. Đang tự bật lại tab Maps…");
   while (document.visibilityState === "hidden" && !window.__diabaStop?.[section] && !window.__diabaStop?.[`ai:${section}`]) {
+    const waited = Date.now() - t0;
+    if (waited >= PAUSE_MAX_MS) {
+      throw new Error(
+        `Tab Google Maps bị ẩn quá ${Math.round(PAUSE_MAX_MS / 1000)}s nên trình duyệt ngừng đọc trang. Giữ cửa sổ Chrome ở trước mặt rồi thu thập lại.`,
+      );
+    }
+    if (!nudged && waited >= PAUSE_NUDGE_MS) {
+      nudged = true;
+      try { chrome.runtime.sendMessage({ type: "diaba:focus" }); } catch { /* background đã đóng */ }
+    }
+    if (waited - reportedAt >= 5000) {
+      reportedAt = waited;
+      reportProgress(section, "running", `Tạm dừng ${Math.round(waited / 1000)}s: tab Google Maps đang bị ẩn. Mở lại tab Maps (hoặc để cửa sổ Chrome ở trước mặt) thì đọc tiếp.`);
+    }
     markProgress(section);
     await wait(1000);
   }
