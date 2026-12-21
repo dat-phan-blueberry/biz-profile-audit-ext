@@ -232,7 +232,7 @@ chrome.runtime.onConnectExternal.addListener((port) => {
 chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
   // Lệnh ping kiểm tra extension đã cài chưa
   if (message.type === "diaba:ping") {
-    installationHealth().then(health => sendResponse({ ok: true, version: EXTENSION_VERSION, ...health }));
+    installationHealth().then(health => sendResponse({ ok: true, version: EXTENSION_VERSION, features: ["collect", "poster"], ...health }));
     return true;
   }
 
@@ -343,4 +343,334 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+});
+
+/* ================= TỜ RƠI TỰ ĐỘNG: chụp Google Maps → ghép ảnh → ChatGPT → trả ảnh ================= */
+
+const POSTER_VIEWS = [
+  ["overview", "Tổng quan"],
+  ["menu", "Thực đơn"],
+  ["reviews", "Đánh giá"],
+  ["about", "Giới thiệu"],
+];
+const POSTER_TIMEOUT_MS = 9 * 60 * 1000;
+
+function dataUrlToBlob(dataUrl) {
+  const [meta, body] = String(dataUrl).split(",");
+  const mime = (meta.match(/data:([^;]+)/) || [])[1] || "image/jpeg";
+  const binary = atob(body || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
+
+async function blobToDataUrl(blob) {
+  return `data:${blob.type || "application/octet-stream"};base64,${arrayBufferToBase64(await blob.arrayBuffer())}`;
+}
+
+async function stitchPosterShots(shots) {
+  if (shots.length === 1) return shots[0].dataUrl;
+  const bitmaps = await Promise.all(shots.map(async (shot) => createImageBitmap(dataUrlToBlob(shot.dataUrl))));
+  const columns = 2;
+  const cell = 1024;
+  const gap = 18;
+  const pad = 18;
+  const scaled = bitmaps.map((bitmap) => {
+    const scale = Math.min(1, cell / bitmap.width);
+    return { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) };
+  });
+  const rows = Math.ceil(bitmaps.length / columns);
+  const rowHeights = Array.from({ length: rows }, (_, row) => {
+    const heights = scaled.slice(row * columns, row * columns + columns).map((item) => item.height);
+    return Math.max(...heights, 1);
+  });
+  const width = pad * 2 + columns * cell + (columns - 1) * gap;
+  const height = pad * 2 + rowHeights.reduce((sum, value) => sum + value, 0) + (rows - 1) * gap;
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, width, height);
+  const rowTops = [];
+  let rowCursor = pad;
+  for (const rowHeight of rowHeights) {
+    rowTops.push(rowCursor);
+    rowCursor += rowHeight + gap;
+  }
+  bitmaps.forEach((bitmap, index) => {
+    const col = index % columns;
+    const row = Math.floor(index / columns);
+    const x = pad + col * (cell + gap);
+    const cellY = rowTops[row];
+    const item = scaled[index];
+    ctx.drawImage(bitmap, x + Math.round((cell - item.width) / 2), cellY + Math.round((rowHeights[row] - item.height) / 2), item.width, item.height);
+    ctx.fillStyle = "#FF6D0B";
+    ctx.beginPath();
+    ctx.arc(x + 42, cellY + 42, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#FFFFFF";
+    ctx.font = "700 32px Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(index + 1), x + 42, cellY + 44);
+    bitmap.close?.();
+  });
+  const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
+  return blobToDataUrl(blob);
+}
+
+async function capturePosterShots(mapsUrl, origin, onProgress, state) {
+  let tab = null;
+  const shots = [];
+  try {
+    if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+    onProgress("Đang mở Google Maps…");
+    tab = await chrome.tabs.create({
+      url: mapsUrl,
+      active: true,
+      ...(origin?.windowId != null ? { windowId: origin.windowId, index: origin.index + 1, openerTabId: origin.id } : {}),
+    });
+    if (tab.windowId != null) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    await waitForTabLoad(tab.id, 30000);
+    await wait(3000);
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["poster-capture.js"] });
+    await chrome.tabs.update(tab.id, { active: true });
+    if (tab.windowId != null) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    await wait(600);
+
+    for (const [view, label] of POSTER_VIEWS) {
+      if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+      const result = await chrome.tabs
+        .sendMessage(tab.id, { type: "POSTER_CAPTURE_VIEW", view })
+        .catch((error) => ({ ok: false, error: error.message }));
+      if (!result?.ok) {
+        onProgress(`Không chụp được tab ${label}: ${result?.error || "không thấy tab"}`);
+        continue;
+      }
+      await wait(300);
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+      shots.push({ view, dataUrl });
+      onProgress(`Đã chụp ${shots.length}/${POSTER_VIEWS.length}: ${label}`);
+      await wait(500);
+    }
+    if (shots.length === 0) throw new Error("Không chụp được tab nào trên Google Maps của quán.");
+    return shots;
+  } finally {
+    if (tab?.id) {
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch {
+        // tab đã bị đóng
+      }
+      if (origin?.id != null) chrome.tabs.update(origin.id, { active: true }).catch(() => {});
+      if (origin?.windowId != null) chrome.windows.update(origin.windowId, { focused: true }).catch(() => {});
+    }
+  }
+}
+
+async function fetchWithTimeout(url, init = {}, timeoutMs = 20000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchRemoteImageAsDataUrl(url) {
+  for (const credentials of ["omit", "include"]) {
+    try {
+      const response = await fetchWithTimeout(url, { credentials }, 20000);
+      if (!response.ok) continue;
+      const blob = await response.blob();
+      if (!blob.type.startsWith("image/") || blob.size < 500) continue;
+      return blobToDataUrl(blob);
+    } catch {
+      // thử chế độ credentials khác
+    }
+  }
+  return "";
+}
+
+async function assertGeneratedPosterImage(imageDataUrl, collageDataUrl, phoneMockupDataUrl) {
+  const inputs = [
+    { dataUrl: collageDataUrl, label: "ảnh ghép" },
+    { dataUrl: phoneMockupDataUrl, label: "phone mockup" },
+  ];
+  for (const input of inputs) {
+    if (imageDataUrl === input.dataUrl) {
+      throw new Error(`ChatGPT trả lại đúng ${input.label} đã gửi thay vì ảnh mới. Kiểm tra tab ChatGPT rồi bấm Thử lại.`);
+    }
+  }
+  try {
+    const generated = await createImageBitmap(dataUrlToBlob(imageDataUrl));
+    for (const input of inputs) {
+      const source = await createImageBitmap(dataUrlToBlob(input.dataUrl));
+      const sameSize = generated.width === source.width && generated.height === source.height;
+      source.close?.();
+      if (sameSize) {
+        generated.close?.();
+        throw new Error(`Ảnh ChatGPT trả về trùng kích thước ${input.label} đã gửi, có vẻ chưa tạo ảnh mới. Kiểm tra tab ChatGPT rồi bấm Thử lại.`);
+      }
+    }
+    generated.close?.();
+  } catch (error) {
+    if (/trùng kích thước/.test(error?.message || "")) throw error;
+    // không đọc được kích thước thì chỉ dựa vào so khớp dữ liệu ở trên
+  }
+}
+
+async function runChatGptPoster(collageDataUrl, phoneMockupDataUrl, prompt, origin, onProgress, state) {
+  if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+  const config = await chrome.storage.local.get("posterChatGptUrl");
+  const chatUrl = (typeof config?.posterChatGptUrl === "string" && config.posterChatGptUrl.trim()) || "https://chatgpt.com/";
+  onProgress("Đang mở ChatGPT…");
+  const tab = await chrome.tabs.create({
+    url: chatUrl,
+    active: true,
+    ...(origin?.windowId != null ? { windowId: origin.windowId, index: origin.index + 1, openerTabId: origin.id } : {}),
+  });
+  if (state) state.chatTabId = tab.id;
+  if (tab.windowId != null) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  const closeChatTab = async () => {
+    if (state) state.chatTabId = null;
+    try {
+      await chrome.tabs.remove(tab.id);
+    } catch {
+      // tab đã bị đóng
+    }
+    if (origin?.id != null) chrome.tabs.update(origin.id, { active: true }).catch(() => {});
+    if (origin?.windowId != null) chrome.windows.update(origin.windowId, { focused: true }).catch(() => {});
+  };
+
+  try {
+    await waitForTabLoad(tab.id, 45000);
+    await wait(2500);
+    if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+    // Hook MAIN world bắt ảnh ở tầng dữ liệu (fetch/XHR/createObjectURL) — không bám cấu trúc HTML của ChatGPT.
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: "MAIN", files: ["poster-net-hook.js"] });
+    } catch (error) {
+      console.warn("[poster] không cài được net hook, vẫn dùng quét ảnh DOM:", error);
+    }
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["chatgpt-poster.js"] });
+    onProgress("Đang gửi ảnh ghép + phone mockup + prompt cho ChatGPT…");
+    const heartbeat = setInterval(() => onProgress("Đang chờ ChatGPT tạo ảnh…"), 15000);
+    let response;
+    try {
+      response = await chrome.tabs
+        .sendMessage(tab.id, {
+          type: "DIABA_GPT_POSTER",
+          prompt,
+          images: [
+            { dataUrl: collageDataUrl, imageName: "google-maps-collage.jpg" },
+            { dataUrl: phoneMockupDataUrl, imageName: "phone-mockup.png" },
+          ],
+        })
+        .catch((error) => ({ ok: false, error: error.message }));
+    } finally {
+      clearInterval(heartbeat);
+    }
+    if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+    if (!response?.ok || (!response.imageDataUrl && !response.imageUrl)) {
+      throw new Error(response?.error || "ChatGPT không trả về ảnh.");
+    }
+    let imageDataUrl = response.imageDataUrl || "";
+    if (!imageDataUrl && response.imageUrl) {
+      onProgress("Đang tải ảnh từ ChatGPT…");
+      imageDataUrl = await fetchRemoteImageAsDataUrl(response.imageUrl);
+    }
+    if (!imageDataUrl) throw new Error("Không tải được ảnh ChatGPT trả về.");
+    await assertGeneratedPosterImage(imageDataUrl, collageDataUrl, phoneMockupDataUrl);
+    onProgress("Đã nhận ảnh phần giữa từ ChatGPT");
+    await closeChatTab();
+    return imageDataUrl;
+  } catch (error) {
+    if (state?.cancelled) {
+      await closeChatTab();
+    } else {
+      // Giữ tab ChatGPT mở để còn xem/đăng nhập, nhưng đưa sale về lại Địa Bạ để thấy lỗi và chọn Thử lại / Dùng cách thủ công.
+      if (origin?.id != null) chrome.tabs.update(origin.id, { active: true }).catch(() => {});
+      if (origin?.windowId != null) chrome.windows.update(origin.windowId, { focused: true }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+async function autoPosterFlow(mapsUrl, prompt, phoneMockupDataUrl, onProgress, origin, state) {
+  const shots = await capturePosterShots(mapsUrl, origin, onProgress, state);
+  if (state?.cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
+  onProgress(`Đang ghép ${shots.length} ảnh chụp Google Maps thành 1 tấm…`);
+  const collageDataUrl = await stitchPosterShots(shots);
+  const imageDataUrl = await runChatGptPoster(collageDataUrl, phoneMockupDataUrl, prompt, origin, onProgress, state);
+  return { ok: true, imageDataUrl, collageDataUrl, shotCount: shots.length, views: shots.map((shot) => shot.view) };
+}
+
+function autoPosterWithDeadline(mapsUrl, prompt, phoneMockupDataUrl, onProgress, origin, state) {
+  return Promise.race([
+    autoPosterFlow(mapsUrl, prompt, phoneMockupDataUrl, onProgress, origin, state),
+    wait(POSTER_TIMEOUT_MS).then(() => ({ ok: false, errors: [`Quá ${POSTER_TIMEOUT_MS / 60000} phút chưa tạo xong ảnh tờ rơi.`] })),
+  ]);
+}
+
+/** Kênh Port riêng cho nút "Tạo ảnh tờ rơi": web gửi link Maps + prompt, extension làm hết rồi trả ảnh. */
+chrome.runtime.onConnectExternal.addListener((port) => {
+  if (port.name !== "diaba-poster") return;
+  let closed = false;
+  const state = { cancelled: false, chatTabId: null };
+  port.onDisconnect.addListener(() => {
+    closed = true;
+    state.cancelled = true;
+    if (state.chatTabId != null) {
+      chrome.tabs.sendMessage(state.chatTabId, { type: "DIABA_GPT_POSTER_CANCEL" }).catch(() => {});
+    }
+  });
+  const post = (msg) => {
+    if (!closed) {
+      try {
+        port.postMessage(msg);
+      } catch {
+        closed = true;
+      }
+    }
+  };
+  port.onMessage.addListener(async (message) => {
+    if (message?.type !== "diaba:poster_auto") return;
+    if (!isGoogleMapsUrl(message.mapsUrl)) {
+      post({ type: "result", ok: false, errors: ["Chỉ nhận link Google Maps."] });
+      return;
+    }
+    if (typeof message.prompt !== "string" || !message.prompt.trim()) {
+      post({ type: "result", ok: false, errors: ["Thiếu prompt cho ChatGPT."] });
+      return;
+    }
+    if (typeof message.phoneMockupDataUrl !== "string" || !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(message.phoneMockupDataUrl)) {
+      post({ type: "result", ok: false, errors: ["Thiếu phone mockup của quán để gửi ChatGPT."] });
+      return;
+    }
+    try {
+      const result = await autoPosterWithDeadline(
+        message.mapsUrl,
+        message.prompt,
+        message.phoneMockupDataUrl,
+        (detail) => post({ type: "progress", stage: "poster", detail }),
+        port.sender?.tab,
+        state
+      );
+      post({ type: "result", ...result });
+    } catch (error) {
+      console.error("[poster] auto lỗi:", error);
+      post({ type: "result", ok: false, errors: [error?.message || String(error)] });
+    }
+  });
 });
