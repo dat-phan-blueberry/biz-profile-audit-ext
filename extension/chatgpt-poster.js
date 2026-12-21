@@ -99,7 +99,7 @@
     if (isShown(direct)) return direct;
     return (
       Array.from(document.querySelectorAll('button, [role="button"]')).find((button) =>
-        isShown(button) && /^(stop|stop generating|dừng|dừng tạo)/i.test(norm(button.getAttribute("aria-label") || button.innerText || ""))
+        isShown(button) && /^(stop|stop generating|stop streaming|dừng|dừng tạo|dừng phản hồi)/i.test(norm(button.getAttribute("aria-label") || button.innerText || ""))
       ) || null
     );
   }
@@ -130,6 +130,69 @@
     }
   }
 
+  // Dấu ảnh thu nhỏ 24×24 trên nền trắng để nhận ra bản sao ảnh đã gửi (ChatGPT nén/đổi cỡ khi upload).
+  const GRID = 24;
+  const ECHO_ASPECT_TOLERANCE = 0.04;
+  const ECHO_MAX_DIFF = 0.08;
+
+  function visualGridFromDrawable(source) {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = GRID;
+      canvas.height = GRID;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, GRID, GRID);
+      ctx.drawImage(source, 0, 0, GRID, GRID);
+      const data = ctx.getImageData(0, 0, GRID, GRID).data;
+      const grid = new Array(GRID * GRID * 3);
+      for (let i = 0, j = 0; i < data.length; i += 4) {
+        grid[j++] = data[i];
+        grid[j++] = data[i + 1];
+        grid[j++] = data[i + 2];
+      }
+      return grid;
+    } catch {
+      return null;
+    }
+  }
+
+  async function blobVisualGrid(blob) {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      const grid = visualGridFromDrawable(bitmap);
+      bitmap.close?.();
+      return grid;
+    } catch {
+      return null;
+    }
+  }
+
+  function visualDiff(a, b) {
+    if (!a || !b || a.length !== b.length) return 1;
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+    return sum / (a.length * 255);
+  }
+
+  function nearSameAspect(w1, h1, w2, h2) {
+    if (!w1 || !h1 || !w2 || !h2) return false;
+    const a = w1 / h1;
+    const b = w2 / h2;
+    return Math.abs(a - b) / Math.max(a, b) <= ECHO_ASPECT_TOLERANCE;
+  }
+
+  function sameVisualContent(item, inputs) {
+    return inputs.some(
+      (input) =>
+        input.grid &&
+        item.grid &&
+        nearSameAspect(item.width, item.height, input.width, input.height) &&
+        visualDiff(input.grid, item.grid) < ECHO_MAX_DIFF
+    );
+  }
+
   async function imageFingerprints(images) {
     const out = [];
     for (const image of images) {
@@ -137,7 +200,12 @@
         const blob = dataUrlToBlob(image.dataUrl);
         const hash = await blobHash(blob);
         const bitmap = await createImageBitmap(blob);
-        out.push({ hash, width: bitmap.width, height: bitmap.height });
+        out.push({
+          hash,
+          width: bitmap.width,
+          height: bitmap.height,
+          grid: visualGridFromDrawable(bitmap),
+        });
         bitmap.close?.();
       } catch {
         // ảnh lỗi thì bỏ qua, vẫn còn chặn theo src
@@ -176,19 +244,28 @@
           const bitmap = await createImageBitmap(item.blob);
           item.width = bitmap.width;
           item.height = bitmap.height;
+          item.grid = visualGridFromDrawable(bitmap);
           bitmap.close?.();
         } catch {
           continue;
         }
+      } else if (!item.grid) {
+        item.grid = await blobVisualGrid(item.blob);
       }
       if (item.width < 160 || item.height < 160) continue;
       if (inputs.some((input) => input.width === item.width && input.height === item.height)) continue;
-      if (!best || item.width * item.height > best.width * best.height) best = item;
+      // ChatGPT nén/đổi cỡ ảnh đính kèm khi upload → bản sao ảnh ghép/mockup có hash và kích thước khác;
+      // loại bằng tỉ lệ + nội dung thu nhỏ để không lấy nhầm nó làm ảnh tờ rơi.
+      if (sameVisualContent(item, inputs)) continue;
+      // Ảnh cuối thường nét/lớn nhất; cùng kích thước thì bản mới nhất (ChatGPT có thể tải ảnh mờ rồi bản rõ).
+      const area = item.width * item.height;
+      const bestArea = best ? best.width * best.height : 0;
+      if (!best || area > bestArea || (area === bestArea && item.at > best.at)) best = item;
     }
     return best;
   }
 
-  /** Ảnh đính kèm người dùng hiện lại trong khung chat (blob URL mới) → loại bằng kích thước hoặc dấu nội dung. */
+  /** Ảnh đính kèm người dùng hiện lại trong khung chat (blob URL mới, có thể đã nén/đổi cỡ) → loại bằng kích thước, dấu nội dung hoặc nội dung thu nhỏ. */
   async function isInputEcho(img, inputs) {
     if (!inputs.length) return false;
     if (inputs.some((item) => item.width === img.naturalWidth && item.height === img.naturalHeight)) return true;
@@ -198,8 +275,17 @@
         const hash = await blobHash(await (await fetch(src)).blob());
         if (hash && inputs.some((item) => item.hash === hash)) return true;
       } catch {
-        // không đọc được blob thì giữ ảnh làm ứng viên
+        // không đọc được blob thì vẫn xét nội dung thu nhỏ bên dưới
       }
+    }
+    if (!img.__diabaGrid) img.__diabaGrid = visualGridFromDrawable(img) || null;
+    if (
+      sameVisualContent(
+        { width: img.naturalWidth, height: img.naturalHeight, grid: img.__diabaGrid },
+        inputs
+      )
+    ) {
+      return true;
     }
     return false;
   }
@@ -347,48 +433,58 @@
     }
 
     const deadline = Date.now() + 300000;
+    // Ảnh ChatGPT có thể xuất hiện/tải bản mờ NGAY TRONG KHI còn tạo (nút Stop còn hiện).
+    // Chỉ trả ảnh khi ChatGPT đã tạo xong: nút Stop biến mất và ảnh cuối đứng yên đủ lâu.
+    const SETTLE_MS = 2000;
     let stoppedSince = 0;
     let sawStop = false;
-    let stableSrc = "";
-    let stableSince = 0;
-    let stableImage = null;
+    let finishedKey = "";
+    let finishedSince = 0;
     while (Date.now() < deadline) {
       if (cancelled) throw new Error("Đã dừng tạo ảnh tờ rơi.");
       const stop = findStopButton();
       if (stop) sawStop = true;
+      let candidate = null;
       const captured = await pickCapturedImage(inputs);
       if (captured) {
-        if (!stop) {
-          await sleep(400);
-          if (!findStopButton()) return { ok: true, imageDataUrl: await blobToDataUrl(captured.blob) };
-        } else if (Date.now() - captured.at >= 5000) {
-          return { ok: true, imageDataUrl: await blobToDataUrl(captured.blob) };
+        candidate = {
+          key: `net:${captured.hash || captured.at}`,
+          read: async () => ({ ok: true, imageDataUrl: await blobToDataUrl(captured.blob) }),
+        };
+      } else {
+        const candidates = [];
+        for (const img of newRasterImages(beforeSrcs)) {
+          if (!(await isInputEcho(img, inputs))) candidates.push(img);
+        }
+        candidates.sort((a, b) => b.naturalWidth * b.naturalHeight - a.naturalWidth * a.naturalHeight);
+        if (candidates.length > 0) {
+          const img = candidates[0];
+          const srcNow = img.currentSrc || img.src || "";
+          candidate = { key: `dom:${srcNow}:${img.naturalWidth}x${img.naturalHeight}`, read: () => extractImage(img) };
         }
       }
-      const hasNewAssistant = assistantMessages().length > beforeAssistantCount;
-      const candidates = [];
-      for (const img of newRasterImages(beforeSrcs)) {
-        if (!(await isInputEcho(img, inputs))) candidates.push(img);
-      }
-      candidates.sort((a, b) => b.naturalWidth * b.naturalHeight - a.naturalWidth * a.naturalHeight);
-      if (candidates.length > 0) {
-        const img = candidates[0];
-        const srcNow = img.currentSrc || img.src || "";
-        if (!stop) {
-          await sleep(1200);
-          if (!findStopButton()) return extractImage(img);
-        } else if (stableSrc !== srcNow || stableImage !== img) {
-          stableSrc = srcNow;
-          stableImage = img;
-          stableSince = Date.now();
-        } else if (Date.now() - stableSince > 5000) {
-          return extractImage(img);
+      if (stop) {
+        finishedKey = "";
+        finishedSince = 0;
+      } else if (candidate) {
+        if (finishedKey !== candidate.key) {
+          finishedKey = candidate.key;
+          finishedSince = Date.now();
+        } else if (Date.now() - finishedSince >= SETTLE_MS) {
+          if (findStopButton()) {
+            finishedKey = "";
+            finishedSince = 0;
+          } else {
+            const result = await candidate.read();
+            if (result.ok) return result;
+            if (result.error) throw new Error(result.error);
+          }
         }
       } else {
-        stableSrc = "";
-        stableImage = null;
-        stableSince = 0;
+        finishedKey = "";
+        finishedSince = 0;
       }
+      const hasNewAssistant = assistantMessages().length > beforeAssistantCount;
       if (!stop && (hasNewAssistant || sawStop)) {
         if (!stoppedSince) stoppedSince = Date.now();
         if (Date.now() - stoppedSince > 20000) {

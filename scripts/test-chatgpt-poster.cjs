@@ -81,6 +81,38 @@ send.addEventListener('click', () => {
   composer.innerHTML = ''; attachments.innerHTML = ''; pendingFiles = []; send.disabled = true;
   const stop = document.createElement('button'); stop.setAttribute('data-testid', 'stop-button'); stop.textContent = 'Stop';
   document.getElementById('composer').appendChild(stop);
+  if (mode === 'echo') {
+    // ChatGPT nén/đổi cỡ ảnh đính kèm khi upload → bản sao ảnh ghép (600×400 → 300×200) bị hook bắt như ảnh mạng;
+    // ảnh thật chỉ nằm trong DOM (data URL, không qua hook) và hiện sau khi Stop mất.
+    setTimeout(() => {
+      const source = new Image();
+      source.onload = () => {
+        const c = document.createElement('canvas'); c.width = 300; c.height = 200;
+        c.getContext('2d').drawImage(source, 0, 0, 300, 200);
+        c.toBlob((blob) => { window.__echoBlobUrl = URL.createObjectURL(blob); }, 'image/png');
+      };
+      source.src = window.__collage;
+    }, 500);
+    setTimeout(() => {
+      stop.remove();
+      const canvas = makeNoiseCanvas(360, 600);
+      const assistant = document.createElement('div'); assistant.className = 'turns-unknown-structure';
+      const img = document.createElement('img'); img.src = canvas.toDataURL('image/png'); img.style.width = '360px';
+      assistant.appendChild(img); messages.appendChild(assistant);
+    }, 1800);
+    return;
+  }
+  if (mode === 'slow') {
+    // Ảnh bản mờ về sớm trong lúc ChatGPT còn tạo (nút Stop còn hiện); ảnh thật về sau, Stop mới biến mất.
+    setTimeout(() => {
+      makeNoiseCanvas(240, 400).toBlob((blob) => { window.__previewBlobUrl = URL.createObjectURL(blob); }, 'image/png');
+    }, 400);
+    setTimeout(() => {
+      makeNoiseCanvas(360, 600).toBlob((blob) => { window.__finalBlobUrl = URL.createObjectURL(blob); }, 'image/png');
+    }, 6500);
+    setTimeout(() => { stop.remove(); }, 7200);
+    return;
+  }
   setTimeout(() => {
     const canvas = makeNoiseCanvas(360, 600);
     if (mode === 'net') {
@@ -99,7 +131,19 @@ const makeDataUrl = (w, h, color, type) => {
   const ctx = c.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, w, h);
   return c.toDataURL(type, 0.9);
 };
-window.__collage = makeDataUrl(600, 400, '#15684b', 'image/jpeg');
+const makeCollageCanvas = (w, h) => {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#15684b'); grad.addColorStop(1, '#2563eb');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#f8fafc';
+  for (let i = 0; i < 6; i++) ctx.fillRect(40 + i * 90, 50 + (i % 3) * 100, 70, 130);
+  ctx.fillStyle = '#f59e0b';
+  for (let i = 0; i < 4; i++) ctx.fillRect(60 + i * 130, 320, 90, 40);
+  return c;
+};
+window.__collage = makeCollageCanvas(600, 400).toDataURL('image/jpeg', 0.85);
 window.__mockup = makeDataUrl(540, 960, '#ffffff', 'image/png');
 </script></body></html>`;
 
@@ -126,7 +170,7 @@ async function main() {
     }
     if (!version) throw new Error("Chrome debug không lên");
 
-    for (const mode of ["net", "dom"]) {
+    for (const mode of ["net", "dom", "slow", "echo"]) {
       const target = await (await fetch(`http://127.0.0.1:9360/json/new?${encodeURIComponent(`http://127.0.0.1:${port}/?mode=${mode}`)}`, { method: "PUT" })).json();
       const ws = new WebSocket(target.webSocketDebuggerUrl);
       await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
@@ -158,6 +202,7 @@ async function main() {
       // Thứ tự thật trong extension: hook MAIN world trước, rồi content script.
       await evaluate(fs.readFileSync(HOOK, "utf8"), false);
       await evaluate(fs.readFileSync(DRIVER, "utf8"), false);
+      const startedAt = Date.now();
       const result = await evaluate(`new Promise((resolve) => {
         window.__driverListener(
           {
@@ -179,10 +224,17 @@ async function main() {
         throw new Error(`[${mode}] Driver chưa đính đủ 2 ảnh: ` + JSON.stringify(attachedNames));
       }
       const size = pngSize(result.imageDataUrl);
+      const elapsed = Date.now() - startedAt;
       if (!size || size.width !== 360 || size.height !== 600) {
-        throw new Error(`[${mode}] Lấy nhầm ảnh đính kèm (phải là PNG 360×600 của ChatGPT, nhận: ` + JSON.stringify(size) + ")");
+        throw new Error(`[${mode}] Lấy nhầm ảnh đính kèm/bản mờ (phải là PNG 360×600 của ChatGPT, nhận: ` + JSON.stringify(size) + ", sau " + elapsed + "ms)");
       }
-      console.log(`PASS [${mode}]: driver đính đủ 2 ảnh và trả đúng ảnh 360×600 ChatGPT tạo, không lấy ảnh đã gửi lên.`);
+      if (mode === "echo" && elapsed < 2500) {
+        throw new Error(`[echo] Driver trả ảnh quá sớm (sau ${elapsed}ms), nhiều khả năng lấy bản sao ảnh ghép.`);
+      }
+      if (mode === "slow" && elapsed < 6000) {
+        throw new Error(`[slow] Driver trả ảnh khi ChatGPT còn đang tạo (sau ${elapsed}ms, nút Stop còn hiện tới 7200ms).`);
+      }
+      console.log(`PASS [${mode}]: driver đính đủ 2 ảnh và trả đúng ảnh 360×600 ChatGPT tạo sau ${elapsed}ms, không lấy ảnh đã gửi lên/bản mờ.`);
     }
   } finally {
     chrome.kill();

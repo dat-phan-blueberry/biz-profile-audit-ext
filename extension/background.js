@@ -502,6 +502,44 @@ async function fetchRemoteImageAsDataUrl(url) {
   return "";
 }
 
+const ECHO_GRID = 24;
+const ECHO_MAX_DIFF = 0.08;
+
+function posterVisualGrid(bitmap) {
+  try {
+    const canvas = new OffscreenCanvas(ECHO_GRID, ECHO_GRID);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, ECHO_GRID, ECHO_GRID);
+    ctx.drawImage(bitmap, 0, 0, ECHO_GRID, ECHO_GRID);
+    const data = ctx.getImageData(0, 0, ECHO_GRID, ECHO_GRID).data;
+    const grid = new Array(ECHO_GRID * ECHO_GRID * 3);
+    for (let i = 0, j = 0; i < data.length; i += 4) {
+      grid[j++] = data[i];
+      grid[j++] = data[i + 1];
+      grid[j++] = data[i + 2];
+    }
+    return grid;
+  } catch {
+    return null;
+  }
+}
+
+function posterGridDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return 1;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / (a.length * 255);
+}
+
+function nearSameAspect(w1, h1, w2, h2) {
+  if (!w1 || !h1 || !w2 || !h2) return false;
+  const a = w1 / h1;
+  const b = w2 / h2;
+  return Math.abs(a - b) / Math.max(a, b) <= 0.04;
+}
+
 async function assertGeneratedPosterImage(imageDataUrl, collageDataUrl, phoneMockupDataUrl) {
   const inputs = [
     { dataUrl: collageDataUrl, label: "ảnh ghép" },
@@ -514,18 +552,23 @@ async function assertGeneratedPosterImage(imageDataUrl, collageDataUrl, phoneMoc
   }
   try {
     const generated = await createImageBitmap(dataUrlToBlob(imageDataUrl));
+    const generatedGrid = posterVisualGrid(generated);
     for (const input of inputs) {
       const source = await createImageBitmap(dataUrlToBlob(input.dataUrl));
       const sameSize = generated.width === source.width && generated.height === source.height;
+      // ChatGPT nén/đổi cỡ ảnh đính kèm khi upload → bản sao ảnh ghép/mockup khác kích thước nhưng cùng tỉ lệ + nội dung.
+      const sameContent =
+        nearSameAspect(generated.width, generated.height, source.width, source.height) &&
+        posterGridDiff(generatedGrid, posterVisualGrid(source)) < ECHO_MAX_DIFF;
       source.close?.();
-      if (sameSize) {
+      if (sameSize || sameContent) {
         generated.close?.();
-        throw new Error(`Ảnh ChatGPT trả về trùng kích thước ${input.label} đã gửi, có vẻ chưa tạo ảnh mới. Kiểm tra tab ChatGPT rồi bấm Thử lại.`);
+        throw new Error(`Ảnh ChatGPT trả về giống ${input.label} đã gửi (cùng tỉ lệ và nội dung), có vẻ chưa tạo ảnh mới. Kiểm tra tab ChatGPT rồi bấm Thử lại.`);
       }
     }
     generated.close?.();
   } catch (error) {
-    if (/trùng kích thước/.test(error?.message || "")) throw error;
+    if (/giống .* đã gửi|trùng kích thước/.test(error?.message || "")) throw error;
     // không đọc được kích thước thì chỉ dựa vào so khớp dữ liệu ở trên
   }
 }
